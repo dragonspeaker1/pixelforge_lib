@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pixelforge"
+name = "pixelforge_lib"
 version = "0.1.0"
 description = "Procedural pixel-art tile & sprite generation. Single source of truth shared by Lodestar, Pixelry, and the ai-images tooling."
 readme = "README.md"
