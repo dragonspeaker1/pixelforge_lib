@@ -167,35 +167,56 @@ def procedural_water2_frames(size=32, frames=8, **kw):
 def _shore_masks(S, seed=3):
     """Build organic foam masks for the 8 boundary kinds the engine asks for, as float 0..1
     alpha *profiles* measured from the water cell's relevant edge inward. The foam band is
-    irregular (wavy) and feathered — the curvy 'nature' side. Returns a dict of (S,S) arrays:
-      n/e/s/w  : straight-ish edge with a wavy fringe (water borders land on that side)
-      nw/ne/se/sw : OUTER corners (land wraps the corner) -> a rounded quarter-arc of foam
-    The engine composites these as additive bright foam on top of the water cell."""
+    DEEP, SCALLOPED and feathered so the waterline reads as a soft, rounded, curvy nature edge
+    — not a thin straight fringe hugging the square tile border (the owner's "hard square edge"
+    complaint). Returns a dict of (S,S) arrays:
+      n/e/s/w  : a thick scalloped band (water borders land on that side)
+      nw/ne/se/sw : OUTER corners (land wraps the corner) -> a fat rounded quarter-arc of foam
+    The engine composites these as additive bright foam on top of the water cell.
+
+    DESIGN (refs: Warcraft II coastlines + dual-grid autotiling): a straight 1px fringe can never
+    look organic — the eye needs (a) DEPTH so the band itself is a soft gradient, (b) big LOBES
+    (low-k sine) so the inner contour of the foam swells and pinches like a real lapping shoreline,
+    and (c) corner tiles whose foam BULGES across the corner so a convex water corner rounds off
+    instead of stepping. Scallops on perpendicular edges share the same wavenumber/phase family so
+    a foam lobe on the N edge lines up with the lobe on the W edge of the neighbour -> the rounding
+    is continuous around the blob rather than restarting at every tile."""
     rs = np.random.RandomState(seed)
     yy, xx = np.mgrid[0:S, 0:S].astype(float)
 
-    def edge_band(dist):
-        """dist = pixel distance from the foaming edge (0 at edge). Wavy, feathered band."""
-        depth = 9.0
-        # wavy edge: modulate the band depth with a wrapping sine + jitter so it's organic
-        a = np.clip(1.0 - dist / depth, 0, 1) ** 1.4
-        return a
+    DEPTH = 13.0          # band reaches ~40% of the tile -> soft, not a hairline
+    AMP = 3.4             # scallop lobe size (was 2.6, briefly 6 = too spiky) -> gentle rounded swell
+    K = 2                 # low wavenumber -> ~2 broad lobes per edge, reads as gentle waves
+    JIT = 0.8
 
-    def wavy(dist, axis_coord, amp=2.6, k=3, jit=1.4):
-        wob = amp * np.sin(2 * np.pi * k * axis_coord / S) + jit * (rs.rand(*axis_coord.shape) - 0.5)
+    def edge_band(dist):
+        # COSINE-shaped feathered falloff: smooth round shoulders (a linear ramp tipped the lobes
+        # into sharp triangular sawteeth; a raised-cosine rounds the inner contour like real foam).
+        t = np.clip(dist / DEPTH, 0, 1)
+        return 0.5 + 0.5 * np.cos(np.pi * t)
+
+    def wavy(dist, axis_coord, phase=0.0):
+        # the foam's inner edge swells/pinches as a smooth broad bump: subtract a low-freq lobe
+        # (rounded by a small power) from the distance -> rounded scalloped contour, not spikes.
+        s = np.sin(2 * np.pi * K * axis_coord / S + phase)
+        lobe = AMP * np.sign(s) * (np.abs(s) ** 0.7)          # flatter crests -> broader rounded bumps
+        wob = lobe + JIT * (rs.rand(*axis_coord.shape) - 0.5)
         return edge_band(dist - wob)
 
     masks = {}
-    # straight edges (water cell, land on the named side) — foam hugs that edge, curvy inward
-    masks["n"] = wavy(yy, xx)
-    masks["s"] = wavy((S - 1 - yy), xx)
-    masks["w"] = wavy(xx, yy)
-    masks["e"] = wavy((S - 1 - xx), yy)
-    # outer corners: land occupies the diagonal neighbour only -> rounded arc of foam at corner
+    # straight edges (water cell, land on the named side) — phases chosen so adjacent edges' lobes
+    # meet and round the shared corner rather than colliding into a step.
+    masks["n"] = wavy(yy, xx, phase=0.0)
+    masks["s"] = wavy((S - 1 - yy), xx, phase=np.pi)
+    masks["w"] = wavy(xx, yy, phase=0.0)
+    masks["e"] = wavy((S - 1 - xx), yy, phase=np.pi)
+    # outer corners: land wraps the corner -> a FAT rounded arc of foam that bulges over the corner,
+    # so a convex water corner reads round. Radius ~22 (was 16, gated <16) with a deep falloff.
     def corner(cx, cy):
         d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-        wob = 2.2 * np.sin(2 * np.pi * 3 * (xx + yy) / S) + 1.2 * (rs.rand(S, S) - 0.5)
-        return np.clip(1.0 - (d - wob) / 10.0, 0, 1) ** 1.5 * (d < 16)
+        wob = 2.0 * np.sin(2 * np.pi * 2 * (xx + yy) / S) + 0.8 * (rs.rand(S, S) - 0.5)
+        t = np.clip((d - wob) / 20.0, 0, 1)
+        return (0.5 + 0.5 * np.cos(np.pi * t)) * (d < 22)
     masks["nw"] = corner(0, 0)
     masks["ne"] = corner(S - 1, 0)
     masks["sw"] = corner(0, S - 1)
@@ -224,8 +245,10 @@ def shore_overlay_frames(S=32, frames=4, foam=(232, 247, 255), crest=(255, 255, 
             col = foam[None, None, :]
             rgba[..., :3] = col
             rgba[..., 3] = np.clip(a * 235, 0, 235).astype(np.uint8)
-            # bright crest where foam is near its peak, nudged by frame -> shimmer
-            peak = m > (0.78 - 0.06 * np.sin(ph))
+            # bright crest only at the very leading lip of the foam (high threshold), nudged by
+            # frame -> shimmer. Kept narrow so the band reads as a soft white waterline, not a
+            # spiky pure-white sawtooth (a low threshold lit whole lobe tips white).
+            peak = m > (0.90 - 0.05 * np.sin(ph))
             rgba[peak, :3] = crest.astype(np.uint8)
             rgba[peak, 3] = 245
             frs.append(Image.fromarray(rgba, "RGBA"))
